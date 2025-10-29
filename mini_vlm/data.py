@@ -88,3 +88,88 @@ def all_possible_scenes():
                         "right": (shape2, color2),
                     })
     return scenes
+
+def _grid(image_size):
+    coords = torch.linspace(-1.0, 1.0, int(image_size))
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    return xx, yy
+
+
+def shape_mask(shape, center_x, center_y, xx, yy):
+    """Boolean mask of pixels inside a shape centered at (center_x, center_y)."""
+    dx = xx - float(center_x)
+    dy = yy - float(center_y)
+    if shape == "circle":
+        radius = 0.30
+        return dx * dx + dy * dy <= radius * radius
+    if shape == "square":
+        half = 0.26
+        return (dx.abs() <= half) & (dy.abs() <= half)
+    if shape == "triangle":
+        half = 0.30
+        return (dy >= -half) & (dy <= half) & (dx.abs() <= (dy + half) / (2.0 * half) * 0.30)
+    raise ValueError(f"unknown shape: {shape}")
+
+
+def render_scene(scene, image_size=16):
+    """Render a scene as a float tensor (3, image_size, image_size) on a black background."""
+    validate_scene(scene)
+    xx, yy = _grid(image_size)
+    image = torch.zeros(3, int(image_size), int(image_size), dtype=torch.float32)
+    for side, center_x in (("left", -0.45), ("right", 0.45)):
+        shape, color = scene[side]
+        mask = shape_mask(shape, center_x, 0.0, xx, yy).to(image.dtype)
+        rgb = torch.tensor(COLOR_RGB[color], dtype=image.dtype).view(3, 1, 1)
+        image = image + mask.unsqueeze(0) * rgb
+    return image
+
+
+class ShapeSceneDataset(torch.utils.data.Dataset):
+    """In-memory dataset of synthetic shape scenes with captions and token ids."""
+
+    def __init__(self, n_samples=64, image_size=16, seed=0, tokenizer=None, split="train"):
+        if int(n_samples) < 1:
+            raise ValueError("n_samples must be >= 1")
+        self.n_samples = int(n_samples)
+        self.image_size = int(image_size)
+        self.split = split
+        self.tokenizer = tokenizer or CaptionTokenizer()
+        offset = 0 if str(split).startswith("train") else 10007
+        rng = random.Random(int(seed) + offset)
+        catalogue = all_possible_scenes()
+        if self.n_samples <= len(catalogue):
+            chosen = rng.sample(catalogue, self.n_samples)
+        else:
+            chosen = [rng.choice(catalogue) for _ in range(self.n_samples)]
+        self.samples = []
+        for scene in chosen:
+            caption = caption_for_scene(scene)
+            token_ids = torch.tensor(self.tokenizer.encode(caption), dtype=torch.long)
+            self.samples.append({
+                "scene": scene,
+                "caption": caption,
+                "token_ids": token_ids,
+                "image": render_scene(scene, self.image_size),
+            })
+        self.max_len = max(sample["token_ids"].numel() for sample in self.samples)
+        for sample in self.samples:
+            ids = sample["token_ids"]
+            pad_count = self.max_len - ids.numel()
+            if pad_count > 0:
+                pad = torch.full((pad_count,), self.tokenizer.pad_id, dtype=torch.long)
+                sample["token_ids"] = torch.cat([ids, pad], dim=0)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        return self.samples[index]
+
+
+def collate_fn(batch):
+    """Stack images and padded token ids from a list of dataset samples."""
+    return {
+        "images": torch.stack([item["image"] for item in batch], dim=0),
+        "token_ids": torch.stack([item["token_ids"] for item in batch], dim=0),
+        "captions": [item["caption"] for item in batch],
+    }
